@@ -33,6 +33,20 @@ const STATS_INTERVAL: Duration = Duration::from_secs(60);
 /// is due.
 const DRAIN_INTERVAL: Duration = Duration::from_millis(4);
 
+/// USB packets the ring is primed with when a stream begins.
+///
+/// The encoder sends at most `frames_per_packet` SBC frames per packet, and the
+/// link is limited by packets per second, not by bytes, so a stream that starts
+/// with an empty ring sends one-frame packets and needs three times the packet
+/// rate. The Bluetooth link cannot carry that: the profile then reports
+/// `WouldBlock`, the ring stays empty, and playback is intermittent.
+///
+/// Priming fills the ring from the capture queue before the first packet goes
+/// out, so every packet carries a full three frames. The capture queue is 32
+/// packets (1 ms each), so this is 24 ms of audio: near the feedback loop's
+/// 27 ms target and comfortably inside the ring's 85 ms.
+const PRIME_CHUNKS: usize = 24;
+
 /// How long to wait before reconnecting the profile after a failure.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
@@ -62,6 +76,8 @@ pub struct Pipeline {
     /// Whether the last service pass was feeding the ring, so entering a stream
     /// can be told from continuing one.
     was_feeding: bool,
+    /// Whether the ring holds its start-up prefill, so PCM may reach the encoder.
+    primed: bool,
     psms_registered: bool,
     /// When the next capture drain is due, while a stream is being fed.
     drain_due: Instant,
@@ -71,6 +87,16 @@ pub struct Pipeline {
     failure: Option<Failure>,
     /// When the next stats line is due.
     stats_due: Option<Instant>,
+    /// Diagnostics: media packets handed to the stack since the last line.
+    media_sent: u32,
+    /// Diagnostics: media packets the stack refused because the link was busy.
+    media_busy: u32,
+    /// Diagnostics: PCM underruns reported by the facade since the last line.
+    underruns: u32,
+    /// Diagnostics: PCM overruns reported by the facade since the last line.
+    overruns: u32,
+    /// Diagnostics: the cumulative USB drop count the last line reported.
+    usb_dropped_seen: u32,
 }
 
 impl Pipeline {
@@ -106,11 +132,17 @@ impl Pipeline {
             resampler: Resampler::new(usb_audio::SAMPLE_RATE_HZ, usb_audio::SAMPLE_RATE_HZ),
             resampled: [0; usb_audio::CHUNK_SAMPLES * 2],
             was_feeding: false,
+            primed: false,
             psms_registered: false,
             drain_due: Instant::ZERO,
             retry_at: None,
             failure: None,
             stats_due: None,
+            media_sent: 0,
+            media_busy: 0,
+            underruns: 0,
+            overruns: 0,
+            usb_dropped_seen: 0,
         }
     }
 
@@ -216,9 +248,11 @@ impl Pipeline {
                     debug!("a2dp: sink reports {} tenth(s) of a ms of delay", delay)
                 }
                 A2dpEvent::PcmUnderrun { frames, .. } => {
+                    self.underruns = self.underruns.saturating_add(1);
                     debug!("a2dp: {} frame(s) of PCM underrun", frames)
                 }
                 A2dpEvent::PcmOverrun { frames, .. } => {
+                    self.overruns = self.overruns.saturating_add(1);
                     debug!("a2dp: {} frame(s) of PCM overrun", frames)
                 }
                 A2dpEvent::Error(error) => {
@@ -246,11 +280,14 @@ impl Pipeline {
 
         // Entering a stream: drop anything captured before it could be fed and
         // start the resampler from a clean history, so a new stream never plays
-        // audio captured for the previous one.
+        // audio captured for the previous one. The ring also starts unprimed, so
+        // the encoder is not handed an almost-empty ring and forced into
+        // one-frame packets.
         let feeding = self.feeding();
         if feeding && !self.was_feeding {
             while self.pcm.try_receive().is_ok() {}
             self.resampler.reset();
+            self.primed = false;
             self.drain_due = now;
         }
         self.was_feeding = feeding;
@@ -264,11 +301,16 @@ impl Pipeline {
 
         // `poll_media` only produces when the pacing deadline is due.
         while let Some(media) = self.source.poll_media() {
-            if let Err(error) = stack.l2cap_send(media.cid, media.data) {
-                // A busy channel means the packet is lost; the sink conceals it
-                // as a gap and the next packet carries the marker.
-                if error != CoreError::WouldBlock {
-                    debug!("a2dp: media send failed: {}", error);
+            match stack.l2cap_send(media.cid, media.data) {
+                Ok(()) => self.media_sent = self.media_sent.saturating_add(1),
+                Err(error) => {
+                    // A busy channel means the packet is lost; the sink conceals it
+                    // as a gap and the next packet carries the marker.
+                    if error == CoreError::WouldBlock {
+                        self.media_busy = self.media_busy.saturating_add(1);
+                    } else {
+                        debug!("a2dp: media send failed: {}", error);
+                    }
                 }
             }
         }
@@ -276,7 +318,7 @@ impl Pipeline {
         // The USB feedback loop steers on this level.
         usb_audio::set_buffered_frames(self.source.buffered_frames());
 
-        self.log_stats(now);
+        self.log_stats(now, stack);
     }
 
     /// Returns the next facade, drain, or retry deadline.
@@ -284,6 +326,9 @@ impl Pipeline {
         let mut deadline = self.source.next_deadline();
         if self.feeding() {
             deadline = Some(earlier(deadline, self.drain_due));
+        }
+        if let Some(at) = self.stats_due {
+            deadline = Some(earlier(deadline, at));
         }
         if let Some(at) = self.retry_at {
             deadline = Some(earlier(deadline, at));
@@ -322,10 +367,27 @@ impl Pipeline {
     ///
     /// Packets are discarded while no stream can consume them, so the ring
     /// starts a new stream empty instead of replaying stale audio.
+    ///
+    /// A new stream is primed first: the queue is left to fill to
+    /// [`PRIME_CHUNKS`] and then written in one go, so the encoder starts with
+    /// enough audio to put a full [`SourceConfig::frames_per_packet`] in every
+    /// packet. Feeding the ring a packet at a time instead leaves it empty, and
+    /// the resulting one-frame packets need three times the packet rate the
+    /// link can carry.
     fn drain_usb(&mut self) {
         if !self.feeding() {
             while self.pcm.try_receive().is_ok() {}
+            self.primed = false;
             return;
+        }
+
+        if !self.primed {
+            if usb_audio::queued() < PRIME_CHUNKS {
+                // Still filling the prefill; the facade reports the gap as an
+                // underrun and the sink stays silent for these few tens of ms.
+                return;
+            }
+            self.primed = true;
         }
 
         while let Ok(chunk) = self.pcm.try_receive() {
@@ -365,20 +427,34 @@ impl Pipeline {
         );
     }
 
-    /// Logs the stream state and the capture counters.
-    fn log_stats(&mut self, now: Instant) {
+    /// Logs the stream state and the counters since the last line.
+    fn log_stats(&mut self, now: Instant, stack: &DefaultStack) {
         let Some(due) = self.stats_due else {
             return;
         };
         if !Instant::reached(now, due) {
             return;
         }
+        let usb_dropped = usb_audio::dropped();
         info!(
-            "stats: state {}, buffered {} SBC frame(s), usb dropped {}",
+            "stats: state {}, buffered {} SBC frame(s), media sent {} busy {}, underruns {} overruns {}, usb dropped {}, feedback {}, acl outstanding {}/{} flow {}",
             defmt::Debug2Format(&self.source.state()),
             self.source.buffered_frames(),
-            usb_audio::dropped()
+            self.media_sent,
+            self.media_busy,
+            self.underruns,
+            self.overruns,
+            usb_dropped.wrapping_sub(self.usb_dropped_seen),
+            usb_audio::last_feedback(),
+            stack.outstanding_acl_packets(),
+            stack.controller_acl_packets(),
+            stack.acl_flow_control()
         );
+        self.usb_dropped_seen = usb_dropped;
+        self.media_sent = 0;
+        self.media_busy = 0;
+        self.underruns = 0;
+        self.overruns = 0;
         self.stats_due = Some(now.wrapping_add(STATS_INTERVAL));
     }
 }

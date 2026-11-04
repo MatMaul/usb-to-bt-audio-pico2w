@@ -16,7 +16,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use defmt::{debug, info, warn};
-use embassy_futures::join::join3;
+use embassy_futures::join::{join, join3};
 use embassy_rp::peripherals::USB;
 use embassy_rp::usb::Driver;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -55,9 +55,11 @@ pub const CHUNK_SAMPLES: usize = MAX_PACKET_BYTES / 2;
 
 /// Chunks the capture task may queue ahead of the A2DP pipeline.
 ///
-/// The pipeline drains the queue every few milliseconds, so a few packets of
-/// slack cover scheduling jitter without adding audible latency.
-const QUEUE: usize = 8;
+/// The pipeline also uses the queue as the staging area that primes the encoder
+/// ring when a stream starts, so it holds a prefill's worth of 1 ms packets
+/// rather than only a few packets of jitter slack. See
+/// `pipeline::PRIME_CHUNKS`.
+const QUEUE: usize = 32;
 
 /// The advertised rate list. A `static` gives the descriptor a `'static` slice.
 static SAMPLE_RATES: [u32; 1] = [SAMPLE_RATE_HZ];
@@ -75,6 +77,9 @@ static BUFFERED_FRAMES: AtomicU32 = AtomicU32::new(0);
 
 /// PCM packets the capture task dropped because the queue was full.
 static DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// The most recent feedback value written to the host, for diagnostics.
+static LAST_FEEDBACK: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the pipeline is moving PCM into the ring.
 ///
@@ -118,9 +123,22 @@ fn feedback_active() -> bool {
     FEEDING.load(Ordering::Relaxed)
 }
 
+/// Returns how many packets are waiting in the queue.
+///
+/// The pipeline uses it to tell when a prefill has accumulated; see
+/// `pipeline::PRIME_CHUNKS`.
+pub fn queued() -> usize {
+    PCM.len()
+}
+
 /// Returns how many packets were dropped because the queue was full.
 pub fn dropped() -> u32 {
     DROPPED.load(Ordering::Relaxed)
+}
+
+/// Returns the last feedback value sent to the host, for diagnostics.
+pub fn last_feedback() -> u32 {
+    LAST_FEEDBACK.load(Ordering::Relaxed)
 }
 
 /// The USB device halves the audio task drives.
@@ -160,25 +178,27 @@ pub fn build(builder: &mut Builder<'static, Driver<'static, USB>>) -> Parts {
     }
 }
 
-/// Runs the USB device forever.
-#[embassy_executor::task]
-pub async fn device_task(mut device: UsbDevice<'static, Driver<'static, USB>>) -> ! {
-    device.run().await
-}
-
-/// Captures host PCM and answers the host's rate feedback requests forever.
-#[embassy_executor::task]
-pub async fn audio_task(parts: Parts) -> ! {
+/// Runs the USB device, the capture pipeline, and the feedback loop forever.
+///
+/// Keeping them in a single future lets the caller put the whole USB stack on
+/// its own executor. That matters because the isochronous OUT endpoint holds a
+/// single packet: if the task that reads it is not scheduled within a USB frame
+/// the packet is gone, and in this application the work that competes with it is
+/// SBC encoding, which blocks for longer than a frame.
+pub async fn run(mut device: UsbDevice<'static, Driver<'static, USB>>, parts: Parts) -> ! {
     let Parts {
         mut stream,
         mut feedback,
         monitor,
     } = parts;
-    join3(
-        capture(&mut stream),
-        host_feedback(&mut feedback),
-        watch_controls(monitor),
-    )
+    join(async move { device.run().await }, async move {
+        join3(
+            capture(&mut stream),
+            host_feedback(&mut feedback),
+            watch_controls(monitor),
+        )
+        .await
+    })
     .await;
     unreachable!()
 }
@@ -315,6 +335,7 @@ async fn send_feedback(
         ((value >> 8) & 0xff) as u8,
         ((value >> 16) & 0xff) as u8,
     ];
+    LAST_FEEDBACK.store(value, Ordering::Relaxed);
     feedback.write_packet(&bytes).await
 }
 
@@ -341,17 +362,4 @@ async fn watch_controls(monitor: ControlMonitor<'static>) -> ! {
             monitor.muted()
         );
     }
-}
-
-/// Starts the USB device and its audio pipelines.
-///
-/// The three tasks are spawned here so `main` only has to create the driver and
-/// the builder.
-pub fn spawn(
-    spawner: &embassy_executor::Spawner,
-    device: UsbDevice<'static, Driver<'static, USB>>,
-    parts: Parts,
-) {
-    spawner.spawn(device_task(device).unwrap());
-    spawner.spawn(audio_task(parts).unwrap());
 }

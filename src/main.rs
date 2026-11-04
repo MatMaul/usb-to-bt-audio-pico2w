@@ -45,16 +45,18 @@ mod usb_audio;
 use app::SourceApp;
 use bond::BondStore;
 use bt_classic_core::{
-    AUTH_REQUIREMENT_BONDING, ClassOfDevice, DefaultStack, EirAdvertisement, IoCapabilities,
-    PairingAuthorization, PinCode, Role, ScanEnable, SdpConfig, SecurityConfig, SecurityManager,
-    ServiceRecord, StackConfig, sdp_records,
+    AUTH_REQUIREMENT_BONDING, ClassOfDevice, DefaultStack, Duration as CoreDuration,
+    EirAdvertisement, IoCapabilities, PairingAuthorization, PinCode, Role, ScanEnable, SdpConfig,
+    SecurityConfig, SecurityManager, ServiceRecord, StackConfig, sdp_records,
 };
 use bt_classic_embassy::{Buffers, Runner};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::{info, unwrap, warn};
 use defmt_rtt as _;
 use embassy_executor::Spawner;
+use embassy_rp::executor::InterruptExecutor;
 use embassy_rp::gpio::{Level, Output};
+use embassy_rp::interrupt;
 use embassy_rp::interrupt::{Interrupt, InterruptExt, Priority};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIO0, USB};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
@@ -80,6 +82,24 @@ const PLAYER_CLASS_OF_DEVICE: ClassOfDevice = ClassOfDevice::new(0x24_04_1C);
 /// The Audio Source service record a peer finds with SDP.
 static SDP_RECORDS: &[ServiceRecord] = sdp_records![bt_classic_a2dp::AUDIO_SOURCE_RECORD];
 
+/// Page timeout in baseband slots (0.625 ms): 10.24 s.
+///
+/// A bonded speaker is paged without an inquiry, so the controller has no clock
+/// offset for it and has to cover the peer's whole page-scan window. A device
+/// that page scans every 2.56 s (repetition modes R1 and R2) can need slightly
+/// more than the HCI default of `0x2000` (5.12 s), which is enough to make the
+/// stored address time out even though the same page succeeds right after an
+/// inquiry, when the clock offset is known. A successful page still answers in
+/// the peer's first scan window, so the larger timeout only costs time when the
+/// speaker is away.
+const PAGE_TIMEOUT: u16 = 0x4000;
+
+/// How long the stack waits for an outbound connection before cancelling it.
+///
+/// Must stay above [`PAGE_TIMEOUT`], or the stack gives up (and cancels) before
+/// the controller's own page timeout expires.
+const CONNECT_TIMEOUT: CoreDuration = CoreDuration::from_secs(15);
+
 /// How long the watchdog may go unfed before the board resets.
 ///
 /// A wedged executor, such as a stuck cyw43 runner, stops the feeding task and
@@ -93,6 +113,63 @@ async fn watchdog_task(mut watchdog: embassy_rp::watchdog::Watchdog<'static>) ->
         Timer::after(Duration::from_secs(1)).await;
         watchdog.feed(WATCHDOG_TIMEOUT);
     }
+}
+
+/// The executor the USB stack runs on.
+///
+/// The isochronous OUT endpoint holds a single packet: if the task that reads it
+/// is not scheduled within a USB frame (1 ms), the packet is dropped silently,
+/// the host's audio is lost, and the stream is choppy. SBC encoding shares the
+/// thread-mode executor and blocks it for longer than a frame, so USB gets its
+/// own executor above it.
+static USB_EXECUTOR: InterruptExecutor = InterruptExecutor::new();
+
+/// Polls [`USB_EXECUTOR`].
+///
+/// `on_interrupt` is unsafe because it may only run from the interrupt the
+/// executor was started on. This handler is that interrupt, so the whole crate
+/// still denies unsafe code: the allowance below is the single exception.
+#[allow(unsafe_code)]
+#[interrupt]
+fn SWI_IRQ_0() {
+    unsafe { USB_EXECUTOR.on_interrupt() }
+}
+
+/// Builds the USB device and runs it with its audio pipeline.
+///
+/// The device is built here rather than in `main` so that everything it owns
+/// lives on [`USB_EXECUTOR`]: the driver and the device are not `Send`, so they
+/// cannot be handed to a higher-priority executor from thread mode.
+#[embassy_executor::task]
+async fn usb_task(usb: embassy_rp::Peri<'static, USB>) {
+    let usb_config = {
+        let mut config = Config::new(0xc0de, 0xcafe);
+        config.manufacturer = Some("Matthieu");
+        config.product = Some(DEVICE_NAME);
+        config.serial_number = Some("0001");
+        // The CYW43 needs well above the 100 mA a bus-powered device may draw
+        // on paper.
+        config.max_power = 250;
+        config.max_packet_size_0 = 64;
+        config
+    };
+
+    let usb_driver = usb::Driver::new(usb, Irqs);
+    static CONFIG_DESCRIPTOR: static_cell::StaticCell<[u8; 512]> = static_cell::StaticCell::new();
+    static BOS_DESCRIPTOR: static_cell::StaticCell<[u8; 256]> = static_cell::StaticCell::new();
+    static CONTROL_BUF: static_cell::StaticCell<[u8; 128]> = static_cell::StaticCell::new();
+    let mut builder = Builder::new(
+        usb_driver,
+        usb_config,
+        CONFIG_DESCRIPTOR.init([0; 512]),
+        BOS_DESCRIPTOR.init([0; 256]),
+        &mut [], // no msos descriptors
+        CONTROL_BUF.init([0; 128]),
+    );
+
+    let audio = usb_audio::build(&mut builder);
+    let device = builder.build();
+    usb_audio::run(device, audio).await
 }
 
 /// The CYW43 driver, which also carries Bluetooth HCI traffic.
@@ -150,9 +227,28 @@ fn stack_config() -> StackConfig {
             server: Some(SDP_RECORDS),
             ..SdpConfig::default()
         },
+        // Page a stored speaker long enough to reach a slow page-scan window,
+        // and let the stack wait past the controller's own timeout.
+        page_timeout: PAGE_TIMEOUT,
+        connect_timeout: CONNECT_TIMEOUT,
+        // The CYW43439 puts an extra octet before the class of device in every
+        // inquiry result record. Read as the spec orders it, the class of device
+        // of a headset that reports `0x24_0418` arrives as `0x04_1800`, which
+        // no device advertises, so no speaker would ever be selected.
+        inquiry_result_extra_octet: true,
         // Tear down a link whose peer vanished instead of keeping a phantom
         // connection that refuses every reconnect attempt.
         link_supervision_timeout: Some(0x2000),
+        // Gate ACL output on the controller's advertised buffer count.
+        //
+        // The CYW43439 advertises eight ACL buffers but only has a 4 KiB host
+        // ring in front of them. With flow control off the stack never gates, so
+        // a media stream queues thousands of fragments, overruns the controller
+        // ring, and once the controller stops draining it every later packet is
+        // dropped: the link goes silent for good. With it on, at most eight
+        // fragments are in flight (~2 KiB), and a link that cannot keep up shows
+        // up as `WouldBlock` at the L2CAP layer instead of a dead transport.
+        controller_to_host_flow_control: true,
         ..StackConfig::default()
     }
 }
@@ -180,34 +276,13 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(watchdog_task(watchdog)));
 
     // --- USB audio: the host sees a plain 48 kHz stereo speaker.
-    let usb_config = {
-        let mut config = Config::new(0xc0de, 0xcafe);
-        config.manufacturer = Some("Matthieu");
-        config.product = Some(DEVICE_NAME);
-        config.serial_number = Some("0001");
-        // The CYW43 needs well above the 100 mA a bus-powered device may draw
-        // on paper.
-        config.max_power = 250;
-        config.max_packet_size_0 = 64;
-        config
-    };
-
-    let usb_driver = usb::Driver::new(p.USB, Irqs);
-    static CONFIG_DESCRIPTOR: static_cell::StaticCell<[u8; 512]> = static_cell::StaticCell::new();
-    static BOS_DESCRIPTOR: static_cell::StaticCell<[u8; 256]> = static_cell::StaticCell::new();
-    static CONTROL_BUF: static_cell::StaticCell<[u8; 128]> = static_cell::StaticCell::new();
-    let mut builder = Builder::new(
-        usb_driver,
-        usb_config,
-        CONFIG_DESCRIPTOR.init([0; 512]),
-        BOS_DESCRIPTOR.init([0; 256]),
-        &mut [], // no msos descriptors
-        CONTROL_BUF.init([0; 128]),
-    );
-
-    let audio = usb_audio::build(&mut builder);
-    let usb_device = builder.build();
-    usb_audio::spawn(&spawner, usb_device, audio);
+    //
+    // Runs on its own executor above this one, so a long SBC encode cannot delay
+    // reading the isochronous endpoint. `USBCTRL_IRQ` stays below it: its handler
+    // only wakes tasks, and the executor interrupt is what runs them.
+    interrupt::SWI_IRQ_0.set_priority(Priority::P2);
+    let usb_executor = USB_EXECUTOR.start(interrupt::SWI_IRQ_0);
+    usb_executor.spawn(unwrap!(usb_task(p.USB)));
 
     // --- CYW43439: the WiFi firmware boots the chip, then the Bluetooth patch
     // --- firmware runs the BR/EDR controller on the same SPI link.
@@ -242,6 +317,22 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(status::task(control, clm)));
 
     // --- Bluetooth host stack and the A2DP source itself.
+    //
+    // Emergency bond reset: to forget the stored speaker without a full chip
+    // erase, swap the `bonds` line below for this block, flash the board, and
+    // let it boot once. It erases both bond sectors and then parks in `wfi`, so
+    // nothing can pair over the erased sectors; the rest of `main` is
+    // unreachable (expect `unreachable_code` and unused-variable warnings). Put
+    // the `bonds` line back and flash again to run normally.
+    //
+    //     let mut bonds = BondStore::new(p.FLASH);
+    //     match bonds.clear() {
+    //         Ok(()) => info!("bond: erased; flash again without this block"),
+    //         Err(error) => warn!("bond: erasing the bond failed: {}", error),
+    //     }
+    //     loop {
+    //         cortex_m::asm::wfi();
+    //     }
     let bonds = BondStore::new(p.FLASH);
     let security = SecurityManager::new(PinCode::DEFAULT);
 
