@@ -185,5 +185,13 @@ cargo test
 - Storing a key erases a 4 KiB sector with interrupts disabled (tens of
   milliseconds), which happens once per pairing, while the link is idle.
 - The host only streams while something plays: with no application open, the
-  USB interface sits in its zero-bandwidth alternate setting and the Bluetooth
-  link receives no packets.
+  USB interface sits in its zero-bandwidth alternate setting and the board stops
+  sending RTP packets. The AVDTP stream itself stays open today; suspending and
+  resuming it is the first item in [`PLAN.md`](PLAN.md).
+
+## Roadmap
+
+[`PLAN.md`](PLAN.md) lists the remaining work with the files, tests, and risks
+for each item: suspending the stream when playback stops, recovering from a
+controller that never initializes, a bond-reset request, LED and observability
+polish, a per-board USB serial number, and an optional polyphase resampler.
