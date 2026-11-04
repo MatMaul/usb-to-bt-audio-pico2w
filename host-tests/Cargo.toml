@@ -1,0 +1,25 @@
+[package]
+name = "usb-to-bt-audio-pico2w-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Host-runnable tests for the pure modules of usb-to-bt-audio-pico2w"
+
+# The firmware is a `no_std` binary for a Cortex-M target, so its modules cannot
+# be tested in place: linking the firmware pulls in the RP2350 HAL, the CYW43
+# driver, and a linker script. This package compiles the modules that carry no
+# hardware or logging dependency by path for the host, and their `#[cfg(test)]`
+# unit tests run with `cargo test`.
+#
+# `.cargo/config.toml` here overrides the firmware's pinned target so `cargo
+# test` runs on the host without passing `--target` by hand.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+bt-classic-a2dp = { path = "../../bt-classic-rs/bt-classic-a2dp" }
+bt-classic-core = { path = "../../bt-classic-rs/bt-classic-core" }
+
+[lints.rust]
+unsafe_code = "deny"

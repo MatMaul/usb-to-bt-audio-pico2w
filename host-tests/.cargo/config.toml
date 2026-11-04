@@ -1,0 +1,8 @@
+# The firmware package pins the Pico target in `../.cargo/config.toml`, and
+# Cargo inherits config from parent directories. These tests run on the host.
+#
+# If you build on another machine (macOS, Windows, ARM Linux), replace the
+# triple with the one `rustc -vV` reports as `host:`, or ignore this file and
+# run `cargo test --target <host-triple>`.
+[build]
+target = "x86_64-unknown-linux-gnu"

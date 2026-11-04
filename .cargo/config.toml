@@ -1,0 +1,11 @@
+[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+# `cargo run` flashes and attaches RTT through a debug probe.
+runner = "probe-rs run --chip RP235x"
+# Without a probe, build the ELF and flash it with BOOTSEL:
+#   picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/usb-to-bt-audio-pico2w
+
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[env]
+DEFMT_LOG = "info"
