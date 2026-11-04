@@ -34,11 +34,19 @@ never met. The board therefore works in two phases:
    and no pairing. The speaker just has to be on.
 
 Paging the stored address retries every few seconds, so turning the speaker on
-later works without touching the board. If the speaker stays away for about a
-minute of failed attempts, the board stops paging it and scans again; the bond
-is kept, so an inquiry prefers that speaker once it returns, while any other
-audio renderer can be paired in the meantime. That is how a new speaker
-replaces one that is gone.
+later works without touching the board. A stored address is paged without an
+inquiry, so the controller has no clock offset for it and page scans the peer's
+whole window; a device that page scans every 2.56 s can need slightly more than
+the HCI default of 5.12 s, which is why the page timeout is 10.24 s here. A
+successful page still completes in the peer's first scan window.
+
+If the speaker stays away for about a minute of failed attempts, the board stops
+paging it and scans again; the bond is kept, so an inquiry prefers that speaker
+once it returns, while any other audio renderer can be paired in the meantime.
+That is how a new speaker replaces one that is gone. A scan that finds nothing
+returns to paging the bond, because a headset only answers inquiries in pairing
+mode: without that, one give-up would leave the board scanning for the rest of
+the boot and never page the speaker again.
 
 If a device turns out not to offer an A2DP sink, or refuses the stream for good,
 it is skipped and the board looks for another one; it is not paged again until
@@ -63,7 +71,9 @@ erases and rewrites only the sector that does not hold the newest record, and
 each record carries a sequence number and a CRC-32, so an interrupted write
 falls back to the previous bond. The `BOND` region is reserved in `memory.x`, so
 the linker can never place code there and reflashing with picotool leaves it
-untouched.
+untouched. A key the speaker rejects is erased from flash after the failed
+authentication, so a bond that went stale (the speaker forgot the pairing) does
+not fail the same way on every boot: the next attempt pairs afresh.
 
 ## How it fits together
 
@@ -169,6 +179,11 @@ cargo test
 
 ## Behaviour notes
 
+- The CYW43439 pads every inquiry result record with one extra octet before the
+  class of device, so the stack parses those records with
+  `inquiry_result_extra_octet` set (`src/main.rs`). Without it a speaker's class
+  of device is shifted left by a byte, nothing looks like an audio renderer, and
+  the clock offset used to page a freshly discovered device is wrong.
 - SBC only: A2DP's mandatory codec. AAC, aptX and LDAC are out of scope.
 - AVRCP is not implemented. Audio does not need it, and as a source there is no
   target to be; media keys and absolute volume do not work, and the PC's volume
@@ -177,7 +192,8 @@ cargo test
 - One speaker at a time, and one stored bond. A bonded speaker that cannot be
   reached for about a minute stops being paged and the board scans again, which
   is how a different speaker can be paired without erasing anything; the old
-  bond is replaced once the new speaker pairs.
+  bond is replaced once the new speaker pairs, and a scan that finds nothing
+  resumes paging the bond.
 - The first run picks the first audio renderer it hears, so power on one speaker
   at a time. Pairing with this project's sibling
   [`bt-a2dp-sink-pico2w`](../bt-a2dp-sink-pico2w) works too: that board

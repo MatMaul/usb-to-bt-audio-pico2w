@@ -99,4 +99,21 @@ impl BondStore {
         self.sequence = bond.sequence;
         Ok(())
     }
+
+    /// Forgets the stored bond.
+    ///
+    /// Erasing a sector stalls the core (interrupts are disabled) for tens of
+    /// milliseconds, so this belongs on the quiet path like [`BondStore::save`].
+    /// Both sectors are erased, so neither the newest record nor the one kept
+    /// for an interrupted write survives: a bond the peer has rejected must not
+    /// come back on the next boot.
+    pub fn clear(&mut self) -> Result<(), FlashError> {
+        for offset in SECTORS {
+            self.flash
+                .blocking_erase(offset, offset + ERASE_SIZE as u32)?;
+        }
+        self.active = 0;
+        self.sequence = 0;
+        Ok(())
+    }
 }

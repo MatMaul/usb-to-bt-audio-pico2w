@@ -8,9 +8,11 @@
 //!
 //! A stored speaker that stops answering does not pin the board forever: after a
 //! few failed pages the link searches again, keeping the bond so the speaker is
-//! preferred when it comes back. Inbound links are accepted only from the
-//! bonded speaker or the current target; anything else is refused, so a stray
-//! device cannot pose as the peer and strand the link.
+//! preferred when it comes back, and it resumes paging the bond when a search
+//! finds nothing, because a headset only answers inquiries in pairing mode.
+//! Inbound links are accepted only from the bonded speaker or the current
+//! target; anything else is refused, so a stray device cannot pose as the peer
+//! and strand the link.
 //!
 //! Events only record state, because the runner hands them a borrowed stack.
 //! Paging, inquiring, answering a link request, and dropping a link all happen
@@ -71,6 +73,9 @@ pub struct Link {
     incoming: Option<(BdAddr, bool)>,
     /// A link key waiting to be persisted once the link is quiet.
     pending_bond: Option<(BdAddr, LinkKey)>,
+    /// Whether the stored bond was rejected by the peer and has to be erased
+    /// from flash once the link is quiet.
+    forget_bond: bool,
 }
 
 impl Link {
@@ -80,7 +85,13 @@ impl Link {
         let saved = bonds.load();
         let mut security = security;
         if let Some(bond) = saved {
-            info!("bond: restored for {}", bond.addr);
+            // The core logs addresses in HCI order; print the conventional form
+            // too, so the stored speaker can be compared with a scan result.
+            info!(
+                "bond: restored for {} ({})",
+                bond.addr,
+                defmt::Display2Format(&bond.addr)
+            );
             security.set_link_key(bond.addr, bond.key);
         }
 
@@ -96,6 +107,7 @@ impl Link {
             drop_link: None,
             incoming: None,
             pending_bond: None,
+            forget_bond: false,
         }
     }
 
@@ -131,6 +143,13 @@ impl Link {
                     } else {
                         warn!("inquiry: finished with {}", status);
                     }
+                    // A headset only answers inquiries in pairing mode, so a
+                    // bonded speaker the inquiry does not report is still
+                    // reachable by paging. Go back to it rather than inquiring
+                    // for the rest of the boot.
+                    if self.policy.resume_bond() {
+                        info!("inquiry: paging the bonded speaker again");
+                    }
                     self.schedule_retry(now);
                 }
             }
@@ -158,6 +177,15 @@ impl Link {
             }
             Event::ConnectionFailed { addr, status } => {
                 warn!("connection to {} failed: {}", addr, status);
+                if *status == Status::PAGE_TIMEOUT {
+                    // Nothing at the baseband level answered. Without an
+                    // inquiry the controller has no clock offset for a stored
+                    // address, so it waits for the peer's next page scan window.
+                    info!(
+                        "{} did not answer; it is off, out of range, or connected to another device",
+                        addr
+                    );
+                }
                 self.connected = None;
                 match self.policy.connection_failed(*addr) {
                     TargetAfterFailure::Keep => {}
@@ -172,6 +200,17 @@ impl Link {
             }
             Event::Disconnected { addr, reason, .. } => {
                 info!("disconnected from {}: {}", addr, reason);
+                // A peer that refused the stored key disconnects with one of
+                // these reasons, often without a failed `Authentication
+                // Complete`: the flash record would fail the same way next
+                // boot, so forget it here too.
+                if *reason == Status::AUTHENTICATION_FAILURE
+                    || *reason == Status::PIN_OR_KEY_MISSING
+                {
+                    self.security.clear_link_key();
+                    self.pending_bond = None;
+                    self.forget_bond = true;
+                }
                 self.security.reset();
                 self.connected = None;
                 self.schedule_retry(now);
@@ -187,6 +226,11 @@ impl Link {
                 if !result.is_success() {
                     warn!("authentication with {} failed: {}", addr, result);
                     self.security.clear_link_key();
+                    // The same key would be restored from flash on the next
+                    // boot and fail the same way: erase the record once the
+                    // link is quiet so the next attempt pairs afresh.
+                    self.pending_bond = None;
+                    self.forget_bond = true;
                 }
             }
             Event::PairingRequest { addr } => {
@@ -283,14 +327,25 @@ impl Link {
     ///
     /// Writing flash stalls the core for tens of milliseconds with interrupts
     /// off, so it is deferred out of the event path and only done while no
-    /// stream is playing.
+    /// stream is playing. The same pass erases a stored key the peer rejected,
+    /// so a stale bond does not survive a reboot.
     pub fn flush_bond(&mut self, streaming: bool) {
-        let Some((addr, key)) = self.pending_bond else {
-            return;
-        };
         if streaming {
             return;
         }
+        if core::mem::take(&mut self.forget_bond) {
+            match self.bonds.clear() {
+                Ok(()) => info!("bond: erased; the next connection pairs afresh"),
+                Err(error) => {
+                    warn!("bond: erasing the stored link key failed: {}", error);
+                    self.forget_bond = true;
+                }
+            }
+        }
+
+        let Some((addr, key)) = self.pending_bond else {
+            return;
+        };
         match self.bonds.save(addr, key) {
             Ok(()) => {
                 info!("bond: link key stored for {}", addr);

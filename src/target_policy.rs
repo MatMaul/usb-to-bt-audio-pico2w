@@ -14,10 +14,11 @@ pub const BLACKLIST: usize = 4;
 /// How many consecutive page failures a trusted target tolerates before the
 /// link falls back to discovery.
 ///
-/// One attempt costs the page timeout plus the link's five-second retry delay,
-/// so this is about a minute of a speaker being away. The bond survives the
-/// fallback, so an inquiry still finds the old speaker if it comes back.
-pub const TRUSTED_GIVE_UP: u8 = 6;
+/// One attempt costs the page timeout (10.24 s) plus the link's five-second
+/// retry delay, so this is about a minute of a speaker being away. The bond
+/// survives the fallback, and the link resumes paging it when an inquiry finds
+/// nothing, so a speaker that is simply not discoverable is still reached.
+pub const TRUSTED_GIVE_UP: u8 = 4;
 
 /// The Major Device Class of the Audio/Video category.
 const MAJOR_AUDIO_VIDEO: u32 = 0x04;
@@ -148,6 +149,30 @@ impl TargetPolicy {
     pub fn blacklisted(&self, addr: BdAddr) -> bool {
         self.blacklist.contains(&Some(addr))
     }
+
+    /// Returns to paging the bonded speaker after an inquiry found nothing.
+    ///
+    /// A headset only answers inquiries in pairing mode, so a bonded speaker
+    /// that an inquiry does not report is still reachable by paging. Without
+    /// this the link would inquire for the rest of the boot and never page the
+    /// speaker again once it has given up on the stored address. Returns
+    /// whether the bond is the target again.
+    pub fn resume_bond(&mut self) -> bool {
+        let Some(bonded) = self.bonded else {
+            return false;
+        };
+        // The inquiry owns the decision while it has a candidate or a device
+        // is being paged, and a speaker the link rejected stays rejected until
+        // the next boot.
+        if self.target.is_some() || self.blacklisted(bonded) {
+            return false;
+        }
+
+        self.target = Some(bonded);
+        self.trusted = true;
+        self.failures = 0;
+        true
+    }
 }
 
 /// Returns whether `cod` describes a device that renders audio.
@@ -257,6 +282,41 @@ mod tests {
         assert_eq!(policy.target(), Some(addr(2)));
         assert!(policy.is_known(addr(2)));
         assert!(!policy.is_known(addr(1)));
+    }
+
+    #[test]
+    fn an_inquiry_that_finds_nothing_returns_to_the_bond() {
+        let mut policy = TargetPolicy::new(Some(addr(1)));
+        for _ in 0..TRUSTED_GIVE_UP {
+            policy.connection_failed(addr(1));
+        }
+        assert_eq!(policy.target(), None);
+
+        assert!(policy.resume_bond());
+        assert_eq!(policy.target(), Some(addr(1)));
+        // Paging the bond is trusted again, so one failure keeps it.
+        assert_eq!(policy.connection_failed(addr(1)), TargetAfterFailure::Keep);
+        assert_eq!(policy.target(), Some(addr(1)));
+    }
+
+    #[test]
+    fn a_speaker_the_link_rejected_is_not_resumed() {
+        let mut policy = TargetPolicy::new(Some(addr(1)));
+        policy.reject(addr(1));
+        assert!(!policy.resume_bond());
+        assert_eq!(policy.target(), None);
+    }
+
+    #[test]
+    fn resuming_keeps_the_current_target() {
+        let mut policy = TargetPolicy::new(Some(addr(1)));
+        policy.candidate(addr(2));
+        assert!(!policy.resume_bond());
+        assert_eq!(policy.target(), Some(addr(2)));
+
+        let mut policy = TargetPolicy::new(None);
+        assert!(!policy.resume_bond());
+        assert_eq!(policy.target(), None);
     }
 
     #[test]
