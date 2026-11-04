@@ -60,11 +60,15 @@ codegen-units = 1
 debug = 2
 incremental = false
 lto = "fat"
-# The SBC encoder runs in the same executor as the USB device task, and a long
-# encode starves the isochronous endpoint: it holds one packet, so a pass that
-# takes longer than a USB frame loses audio. Speed matters more than size here.
-opt-level = 3
 overflow-checks = false
+
+# The codec is the one crate that measurably pays for `opt-level = 3`. On the
+# RP2350 it cuts the SBC decoder by about 45% and the encoder by 25-45% against
+# `"s"`, while the rest of the image keeps the smaller code size. Measured with
+# the `sbc_bench` example; re-run it before changing this.
+[profile.release.package.bt-classic-sbc]
+opt-level = 3
+
 
 [lints.rust]
 unsafe_code = "deny"

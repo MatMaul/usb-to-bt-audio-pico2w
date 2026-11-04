@@ -4,6 +4,15 @@ runner = "probe-rs run --chip RP235x"
 # Without a probe, build the ELF and flash it with BOOTSEL:
 #   picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/usb-to-bt-audio-pico2w
 
+# `thumbv8m.main` only promises ARMv8-M Mainline, where the DSP extension is
+# optional, so it is off unless the CPU is named. The RP2350's Cortex-M33 has it,
+# and naming the CPU lets LLVM pick `smlabb` for the paired 16-bit
+# multiply-accumulates in the codec filters. That only pays off where the codec
+# is built at `opt-level = 3` (see the profile override in `Cargo.toml`), where
+# it is worth 1-2% on decode and 4-15% on encode; at the image-wide `"s"` it is
+# a wash. Measured with the `sbc_bench` example.
+rustflags = ["-C", "target-cpu=cortex-m33"]
+
 [build]
 target = "thumbv8m.main-none-eabihf"
 
