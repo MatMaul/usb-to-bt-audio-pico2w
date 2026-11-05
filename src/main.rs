@@ -49,7 +49,7 @@ use bt_classic_core::{
     EirAdvertisement, IoCapabilities, PairingAuthorization, PinCode, Role, ScanEnable, SdpConfig,
     SecurityConfig, SecurityManager, ServiceRecord, StackConfig, sdp_records,
 };
-use bt_classic_embassy::{Buffers, Runner};
+use bt_classic_embassy::{DefaultBuffers, Runner};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::{info, unwrap, warn};
 use defmt_rtt as _;
@@ -335,9 +335,10 @@ async fn main(spawner: Spawner) {
         DefaultStack::new(stack_config()),
         bluetooth,
         SourceApp::new(security, bonds),
-        // A little larger than `DefaultBuffers`: the CYW43439 ring buffer can
-        // hand over a full ACL packet plus its type octet in one piece.
-        Buffers::<1100, 259, 1024, 64>::new(),
+        // `DefaultBuffers` is derived from the stack's capacity constants and
+        // leaves room for the packet type octet the CYW43439 hands over in one
+        // piece.
+        DefaultBuffers::new(),
     );
     if let Err(error) = runner.run().await {
         warn!(

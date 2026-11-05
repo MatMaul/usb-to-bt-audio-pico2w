@@ -165,7 +165,7 @@ impl Pipeline {
     /// the PSM also lets a sink that initiates the connection reach us.
     pub fn register(&mut self, stack: &mut DefaultStack) {
         if !self.psms_registered {
-            self.psms_registered = self.source.register_psm(stack).is_ok();
+            self.psms_registered = self.source.register_psms(stack).is_ok();
         }
     }
 
@@ -200,19 +200,9 @@ impl Pipeline {
 
     /// Applies facade actions, drains captured PCM, and sends the media.
     pub fn service(&mut self, now: Instant, stack: &mut DefaultStack) {
-        while let Some(action) = self.source.poll_action() {
-            if let Err(error) = action.apply(stack, now, &mut self.pending) {
-                warn!("a2dp action failed: {}", error);
-            }
-        }
-
-        // The facade has no `ActionSource` implementation, so its deferred
-        // operations (an L2CAP connect or send that was busy) are retried here
-        // rather than by `Actions::drive`.
-        if !self.pending.is_empty()
-            && let Err(error) = self.pending.retry(stack, now)
+        if let Err(error) = bt_classic_core::drive(&mut self.source, stack, now, &mut self.pending)
         {
-            warn!("a2dp retry failed: {}", error);
+            warn!("a2dp action failed: {}", error);
         }
 
         while let Some(event) = self.source.poll_event() {
@@ -301,7 +291,7 @@ impl Pipeline {
 
         // `poll_media` only produces when the pacing deadline is due.
         while let Some(media) = self.source.poll_media() {
-            match stack.l2cap_send(media.cid, media.data) {
+            match media.apply(stack) {
                 Ok(()) => self.media_sent = self.media_sent.saturating_add(1),
                 Err(error) => {
                     // A busy channel means the packet is lost; the sink conceals it
