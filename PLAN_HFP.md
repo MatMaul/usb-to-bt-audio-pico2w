@@ -319,26 +319,27 @@ pacing loop.
     discovery, so a headset that opens its own SLC is not lost.
 
 - Entering a call:
-  - HFP: `gateway.answer(now, AudioProfile::Hfp)`. As AG this applies
+  - HFP: `gateway.hfp().answer(now)`. As AG this applies
     `CallState::Active` and starts SCO setup (`start_ag_audio`). Use
-    `incoming_call` only if the headset should ring and the user should answer
-    on the headset.
-  - HSP: `gateway.answer(now, AudioProfile::Hsp)`. As HSP AG this starts SCO.
+    `gateway.hfp().incoming_call(now, None)` only if the headset should ring and
+    the user should answer on the headset.
+  - HSP: `gateway.hsp().answer(now)`. As HSP AG this starts SCO.
   - If no SLC exists yet, run the discovery above first and start audio when
     `ServiceLevelConnection` arrives.
 
-- Leaving a call: `gateway.hang_up(now, profile)`. HFP applies
-  `CallState::Idle` and stops SCO; HSP stops SCO. Keep the SLC open by default
-  so the next call re-enters quickly; close it on link loss.
+- Leaving a call: `gateway.hfp().hang_up(now)` or `gateway.hsp().hang_up(now)`.
+  HFP applies `CallState::Idle` and stops SCO; HSP stops SCO. Keep the SLC open
+  by default so the next call re-enters quickly; close it on link loss.
 
-- PCM access:
+- PCM access: use the typed profile views (`gateway.hfp()` / `gateway.hsp()`).
   - The active codec determines the rate. HFP `AudioConnected { codec }`
     reports `Cvsd` (8 kHz) or `Msbc` (16 kHz). HSP is always 8 kHz CVSD.
-  - HFP: `write_pcm_i16` / `read_pcm_i16` for both codecs. The engine converts
-    16-bit samples to 8-bit on the CVSD send path, so one API is enough.
-  - HSP: `write_pcm(&[i8])` / `read_pcm(&mut [i8])`.
-  - Route through the profile reported by `active_profile()`, not the one the
-    mode gate wanted.
+  - HFP: `gateway.hfp().write_pcm_i16` / `read_pcm_i16` for both codecs. The
+    engine converts 16-bit samples to 8-bit on the CVSD send path, so one API
+    is enough. The 8-bit accessors are also available.
+  - HSP: `gateway.hsp().write_pcm(&[i8])` / `read_pcm(&mut [i8])`.
+  - Match the profile from the event (or `active_profile()`) once, then use the
+    corresponding view; do not route by the mode gate's original choice.
 
 - Include `gateway.next_deadline()` in `Call::next_deadline()` and
   `Call::handle_timeout` in `SourceApp::handle_timeout`. Missing the deadline
