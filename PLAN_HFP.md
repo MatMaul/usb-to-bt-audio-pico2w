@@ -290,11 +290,11 @@ pacing loop.
 
 - Service pass, in this order:
   1. `gateway.handle_timeout(now)`.
-  2. For `AudioProfile::Hfp` and `AudioProfile::Hsp`, drain
-     `gateway.poll_action(profile)` and apply each with
+  2. Drain `gateway.poll_action()` and apply each with
      `action.apply(stack, now, &mut pending)`.
   3. `pending.retry(stack, now)` — `PendingActions` already covers L2CAP, SDP,
-     **and** SCO sends, so no harness-style `PendingSco` copy is needed.
+     **and** SCO control and sends, so no harness-style `PendingSco` copy is
+     needed.
   4. Drain `gateway.poll_event()` into counters and logs.
 
 - SLC policy: HFP preferred, HSP fallback.
