@@ -211,3 +211,5 @@ cargo test
 for each item: suspending the stream when playback stops, recovering from a
 controller that never initializes, a bond-reset request, LED and observability
 polish, a per-board USB serial number, and an optional polyphase resampler.
+Handset mode (HFP with HSP fallback) is planned separately in
+[`PLAN_HFP.md`](PLAN_HFP.md).

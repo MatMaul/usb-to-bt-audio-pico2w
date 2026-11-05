@@ -2,7 +2,8 @@
 
 This is the working plan for `usb-to-bt-audio-pico2w` after the first two rounds
 of hardening. It assumes the reader can build the firmware, run the host tests,
-and flash a board (see the README).
+and flash a board (see the README). Handset mode (HFP with HSP fallback) is
+planned separately in [`PLAN_HFP.md`](PLAN_HFP.md).
 
 ## Where we are
 

@@ -231,11 +231,6 @@ fn stack_config() -> StackConfig {
         // and let the stack wait past the controller's own timeout.
         page_timeout: PAGE_TIMEOUT,
         connect_timeout: CONNECT_TIMEOUT,
-        // The CYW43439 puts an extra octet before the class of device in every
-        // inquiry result record. Read as the spec orders it, the class of device
-        // of a headset that reports `0x24_0418` arrives as `0x04_1800`, which
-        // no device advertises, so no speaker would ever be selected.
-        inquiry_result_extra_octet: true,
         // Tear down a link whose peer vanished instead of keeping a phantom
         // connection that refuses every reconnect attempt.
         link_supervision_timeout: Some(0x2000),
