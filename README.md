@@ -12,6 +12,13 @@ A2DP source, encoding SBC.
 - USB device: `embassy-usb`'s UAC1 speaker class on the RP2350's full-speed
   device controller (`src/usb_audio.rs`).
 
+The board also advertises an HFP **Audio Gateway** (RFCOMM channel 3) and an
+HSP **Audio Gateway** (channel 4) next to the A2DP source, so a headset can use
+it for calls. M1 is the voice bring-up: the USB side is still a speaker only,
+there is no USB microphone yet, and the call path is enabled with the
+`FORCE_CALL` switch in `src/call.rs` rather than by a softphone. See
+[Handset mode](#handset-mode-m1-bring-up).
+
 ## Wiring
 
 Nothing to wire. The USB port carries both power and the audio stream, and the
@@ -55,8 +62,8 @@ rejects one setup attempt is retried on the same link. Every inquiry result is
 logged with its class of device, so a skipped speaker says why it was skipped.
 
 The on-board LED shows the state: slow blink while idle, faster blink while
-discovering or paging, solid once a speaker is connected, and a rapid blink if
-the controller failed to initialize.
+discovering or paging, solid once a speaker is connected, a double blink while
+call audio is up, and a rapid blink if the controller failed to initialize.
 
 The board is connectable but not discoverable (page scan only): it stays
 reachable for a speaker that reconnects on its own, while no phone can find and
@@ -74,6 +81,30 @@ the linker can never place code there and reflashing with picotool leaves it
 untouched. A key the speaker rejects is erased from flash after the failed
 authentication, so a bond that went stale (the speaker forgot the pairing) does
 not fail the same way on every boot: the next attempt pairs afresh.
+
+## Handset mode (M1 bring-up)
+
+The same ACL link carries two profiles: A2DP for music and HFP/HSP for calls.
+The SDP database advertises both Audio Gateway records, and the voice service
+registers the RFCOMM PSM once so a headset can open the Service Level
+Connection. HFP is preferred; a headset without a Hands-Free record falls back
+to HSP. Both profiles require an authenticated link, like A2DP, and both are
+CVSD-only in M1 (HFP 1.5, no mSBC).
+
+After the link is secure, the board waits two seconds and then prewarms the SLC,
+so the first call does not pay for SDP and RFCOMM. Music keeps playing: the
+voice session sits idle next to A2DP until a call starts.
+
+M1 has no USB microphone and no mode gate, so the call is triggered by a
+compile-time switch. Set `FORCE_CALL` to `true` in `src/call.rs` and flash: the
+board answers as soon as the voice SLC is up, suspends A2DP, and sends a 1 kHz
+test tone to the headset while draining the headset microphone. The log reports
+the profile, codec, SCO link, and a 60 s statistics line; the LED double-blinks.
+A headset hangup ends the call and does not immediately answer again. Leave the
+switch at `false` for normal music-only operation.
+
+The USB microphone, the microphone-driven mode gate, and the automatic
+suspend/resume hangover are the next milestone ([`PLAN_HFP.md`](PLAN_HFP.md)).
 
 ## How it fits together
 
@@ -138,15 +169,19 @@ a larger ring absorbs more jitter, a smaller one shortens the delay.
 | File | Contents |
 |------|----------|
 | `src/main.rs` | Board wiring: peripheral init, USB device, CYW43 bring-up, task spawns, stack configuration |
-| `src/app.rs` | `SourceApp`: the `Application` hooks, link and pipeline routing |
+| `src/app.rs` | `SourceApp`: the `Application` hooks, link, pipeline, and call routing |
 | `src/link.rs` | Discovery, paging, security, and the bond |
 | `src/target_policy.rs` | Which speaker to page, the reject list, and when to give up on a bond |
 | `src/pipeline.rs` | The PCM ring, `A2dpSource` driving, and the media path |
+| `src/call.rs` | The HFP/HSP Audio Gateway, SCO audio, and the speech rings |
+| `src/voice.rs` | The voice SDP records and runtime configuration |
+| `src/voice_profile.rs` | HFP-preferred, HSP-fallback discovery |
 | `src/classify.rs` | Whether a failed stream setup is worth retrying on the peer |
 | `src/resample.rs` | The 48 kHz USB stream resampled to the sink's rate |
 | `src/usb_audio.rs` | The UAC1 speaker, PCM capture, and rate feedback |
 | `src/feedback.rs` | The rate-feedback loop's arithmetic |
 | `src/status.rs` | On-board LED indication |
+| `src/status_pattern.rs` | The LED patterns |
 | `src/bond.rs` | Link-key storage in the reserved flash sectors |
 | `src/bond_record.rs` | The bond record encoding and CRC-32 |
 
@@ -169,8 +204,8 @@ checkouts, and patches `embassy-time`/`embassy-sync` to the local Embassy tree s
 the whole graph shares one time driver and one set of channel types.
 
 The modules that carry no hardware or logging dependency (`target_policy`,
-`bond_record`, `classify`, `feedback`, `resample`) are covered by host tests in
-the `host-tests` package:
+`bond_record`, `classify`, `feedback`, `resample`, `status_pattern`, `voice`,
+`voice_profile`) are covered by host tests in the `host-tests` package:
 
 ```sh
 cd host-tests
@@ -204,12 +239,25 @@ cargo test
   USB interface sits in its zero-bandwidth alternate setting and the board stops
   sending RTP packets. The AVDTP stream itself stays open today; suspending and
   resuming it is the first item in [`PLAN.md`](PLAN.md).
+- Handset mode is advertised but not yet automatic: the USB side is a speaker
+  only until M2 adds the microphone, and the HFP/HSP service is prewarmed but
+  idle unless `FORCE_CALL` in `src/call.rs` is enabled. There is still one bond
+  and one peer, so the music speaker and the call headset must be the same
+  device for now.
+- A call suspends A2DP rather than disconnecting it, and only a suspend the
+  board asked for is resumed; a sink that suspends the stream on its own stays
+  suspended.
 
 ## Roadmap
 
-[`PLAN.md`](PLAN.md) lists the remaining work with the files, tests, and risks
-for each item: suspending the stream when playback stops, recovering from a
-controller that never initializes, a bond-reset request, LED and observability
-polish, a per-board USB serial number, and an optional polyphase resampler.
-Handset mode (HFP with HSP fallback) is planned separately in
-[`PLAN_HFP.md`](PLAN_HFP.md).
+[`PLAN.md`](PLAN.md) lists the remaining music-path work with the files, tests,
+and risks for each item: suspending the stream when playback stops, recovering
+from a controller that never initializes, a bond-reset request, LED and
+observability polish, a per-board USB serial number, and an optional polyphase
+resampler.
+
+Handset mode (HFP with HSP fallback) is tracked in
+[`PLAN_HFP.md`](PLAN_HFP.md). M1, the voice spike, is in: both Audio Gateway
+records, the HFP-preferred/HSP-fallback policy, SCO audio, and the forced-call
+test tone. M2 adds the USB microphone and the mode gate that makes the switch
+automatic.

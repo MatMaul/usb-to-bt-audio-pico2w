@@ -17,14 +17,19 @@
 //! - [`app`] — the [`bt_classic_embassy::Application`] the runner drives.
 //! - [`bond`] — the persisted link key and speaker address.
 //! - [`bond_record`] — the bond record encoding (host-testable).
+//! - [`call`] — the HFP/HSP Audio Gateway, SCO audio, and the speech rings.
 //! - [`classify`] — whether a failed stream setup is worth retrying on the peer.
 //! - [`feedback`] — the USB rate-feedback loop's arithmetic (host-testable).
 //! - [`link`] — discovery, connection state, security, and the bond.
 //! - [`pipeline`] — AVDTP/SBC encoding and the media path.
 //! - [`resample`] — the 48 kHz USB stream resampled to the sink's rate.
 //! - [`status`] — the on-board LED.
+//! - [`status_pattern`] — the LED patterns (host-testable).
 //! - [`target_policy`] — which speaker to page and when to give up on it.
 //! - [`usb_audio`] — the UAC1 speaker and the PCM capture queue.
+//! - [`voice`] — the voice-profile SDP records and runtime configuration
+//!   (host-testable).
+//! - [`voice_profile`] — HFP-preferred, HSP-fallback discovery (host-testable).
 
 #![no_std]
 #![no_main]
@@ -33,14 +38,18 @@
 mod app;
 mod bond;
 mod bond_record;
+mod call;
 mod classify;
 mod feedback;
 mod link;
 mod pipeline;
 mod resample;
 mod status;
+mod status_pattern;
 mod target_policy;
 mod usb_audio;
+mod voice;
+mod voice_profile;
 
 use app::SourceApp;
 use bond::BondStore;
@@ -79,8 +88,15 @@ const DEVICE_NAME: &str = "Pico 2 W A2DP Source";
 /// service classes.
 const PLAYER_CLASS_OF_DEVICE: ClassOfDevice = ClassOfDevice::new(0x24_04_1C);
 
-/// The Audio Source service record a peer finds with SDP.
-static SDP_RECORDS: &[ServiceRecord] = sdp_records![bt_classic_a2dp::AUDIO_SOURCE_RECORD];
+/// The Audio Source and Audio Gateway service records a peer finds with SDP.
+///
+/// The two voice records live in [`voice`], next to the runtime configs whose
+/// channels, feature mask, and version they must match.
+static SDP_RECORDS: &[ServiceRecord] = sdp_records![
+    bt_classic_a2dp::AUDIO_SOURCE_RECORD,
+    voice::HFP_AG_RECORD[0],
+    voice::HSP_AG_RECORD[0],
+];
 
 /// Page timeout in baseband slots (0.625 ms): 10.24 s.
 ///
@@ -212,6 +228,10 @@ fn stack_config() -> StackConfig {
         // refused instead of occupying the link.
         auto_accept_connections: false,
         accept_role: Role::Peripheral,
+        // The voice profiles accept inbound SCO/eSCO requests; the Audio
+        // Gateway answers a call by setting it up itself, but a headset that
+        // starts audio on its own is not refused either.
+        accept_incoming_sco: true,
         // Just Works pairing with bonding: the peer confirms the pair and the
         // controller generates the link key. Pairing needs an application
         // decision, so the stack reports `Event::PairingRequest` and waits for

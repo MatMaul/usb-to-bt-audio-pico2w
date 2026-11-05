@@ -20,6 +20,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-classic-hfp"
+version = "0.0.1"
+dependencies = [
+ "bt-classic-core",
+ "bt-classic-rfcomm",
+ "bt-classic-sbc",
+ "derive_more",
+]
+
+[[package]]
+name = "bt-classic-rfcomm"
+version = "0.0.1"
+dependencies = [
+ "bt-classic-core",
+ "derive_more",
+]
+
+[[package]]
 name = "bt-classic-sbc"
 version = "0.0.1"
 dependencies = [
@@ -157,4 +175,5 @@ version = "0.0.0"
 dependencies = [
  "bt-classic-a2dp",
  "bt-classic-core",
+ "bt-classic-hfp",
 ]

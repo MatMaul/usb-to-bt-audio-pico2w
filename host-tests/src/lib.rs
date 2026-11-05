@@ -23,5 +23,14 @@ pub mod feedback;
 #[path = "../../src/resample.rs"]
 pub mod resample;
 
+#[path = "../../src/status_pattern.rs"]
+pub mod status_pattern;
+
 #[path = "../../src/target_policy.rs"]
 pub mod target_policy;
+
+#[path = "../../src/voice.rs"]
+pub mod voice;
+
+#[path = "../../src/voice_profile.rs"]
+pub mod voice_profile;

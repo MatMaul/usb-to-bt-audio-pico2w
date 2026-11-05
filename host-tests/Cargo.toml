@@ -20,6 +20,7 @@ path = "src/lib.rs"
 [dependencies]
 bt-classic-a2dp = { path = "../../bt-classic-rs/bt-classic-a2dp" }
 bt-classic-core = { path = "../../bt-classic-rs/bt-classic-core" }
+bt-classic-hfp = { path = "../../bt-classic-rs/bt-classic-hfp" }
 
 [lints.rust]
 unsafe_code = "deny"

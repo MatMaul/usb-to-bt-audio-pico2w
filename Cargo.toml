@@ -9,6 +9,8 @@ description = "A USB Audio to Bluetooth Classic A2DP source for the Raspberry Pi
 bt-classic-a2dp = { path = "../bt-classic-rs/bt-classic-a2dp", features = ["defmt"] }
 bt-classic-core = { path = "../bt-classic-rs/bt-classic-core", features = ["defmt"] }
 bt-classic-embassy = { path = "../bt-classic-rs/bt-classic-embassy" }
+bt-classic-hfp = { path = "../bt-classic-rs/bt-classic-hfp", features = ["defmt"] }
+bt-classic-rfcomm = { path = "../bt-classic-rs/bt-classic-rfcomm", features = ["defmt"] }
 
 cyw43 = { path = "../embassy/cyw43", features = ["defmt", "bluetooth"] }
 cyw43-pio = { path = "../embassy/cyw43-pio", features = ["defmt"] }

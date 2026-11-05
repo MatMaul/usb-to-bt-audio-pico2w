@@ -83,6 +83,9 @@ pub struct Pipeline {
     drain_due: Instant,
     /// Set after a profile failure, so a reconnect cannot hammer the peer.
     retry_at: Option<Instant>,
+    /// Whether this pipeline asked for the current suspend, so `resume` only
+    /// undoes our own suspend and not one the sink started.
+    suspend_requested: bool,
     /// Set when the current peer could not get a stream running at all.
     failure: Option<Failure>,
     /// When the next stats line is due.
@@ -136,6 +139,7 @@ impl Pipeline {
             psms_registered: false,
             drain_due: Instant::ZERO,
             retry_at: None,
+            suspend_requested: false,
             failure: None,
             stats_due: None,
             media_sent: 0,
@@ -188,6 +192,8 @@ impl Pipeline {
             return;
         }
         self.retry_at = None;
+        // A source that went idle has no pending suspend to undo.
+        self.suspend_requested = false;
 
         info!("a2dp: opening a stream to {}", addr);
         // The peer is already connected and its class of device said it renders
@@ -195,6 +201,59 @@ impl Pipeline {
         if let Err(error) = self.source.connect_direct(now, handle, addr) {
             warn!("a2dp: connecting to {} failed: {}", addr, error);
             self.retry_at = Some(now.wrapping_add(RETRY_DELAY));
+        }
+    }
+
+    /// Suspends the AVDTP stream while a call owns the link.
+    ///
+    /// A2DP is suspended rather than disconnected, so resuming after the call
+    /// does not renegotiate the stream. Called every service pass while call
+    /// mode is active; it only acts on a stream that is actually streaming, so
+    /// a call that starts during setup is suspended as soon as the stream
+    /// comes up.
+    pub fn suspend(&mut self, now: Instant) {
+        if self.suspend_requested {
+            return;
+        }
+        if self.source.state() != SourceState::Streaming {
+            return;
+        }
+        info!("a2dp: suspending for a call");
+        match self.source.suspend(now) {
+            Ok(()) => self.suspend_requested = true,
+            Err(error) => warn!("a2dp: suspending the stream failed: {}", error),
+        }
+    }
+
+    /// Resumes a stream suspended for a call.
+    pub fn resume(&mut self, now: Instant) {
+        // Only undo a suspend this pipeline asked for. A sink that suspended
+        // the stream on its own must stay suspended.
+        if !self.suspend_requested {
+            return;
+        }
+        match self.source.state() {
+            SourceState::Suspended => {
+                self.suspend_requested = false;
+                info!("a2dp: resuming after the call");
+                if let Err(error) = self.source.resume(now) {
+                    warn!("a2dp: resuming the stream failed: {}", error);
+                    // Fall back to the existing reconnect path: a source that
+                    // cannot resume is disconnected, and `attach` retries once
+                    // it is idle.
+                    let _ = self.source.disconnect(now);
+                    self.retry_at = Some(now.wrapping_add(RETRY_DELAY));
+                }
+            }
+            SourceState::Streaming => {
+                // The suspend never took effect, so there is nothing to undo.
+                self.suspend_requested = false;
+            }
+            _ => {
+                // The stream went away or is still coming up; a later stream
+                // must not inherit the request.
+                self.suspend_requested = false;
+            }
         }
     }
 
@@ -231,6 +290,7 @@ impl Pipeline {
                 }
                 A2dpEvent::Suspended { .. } => info!("a2dp: stream suspended"),
                 A2dpEvent::Disconnected { reason, .. } => {
+                    self.suspend_requested = false;
                     info!("a2dp: disconnected: {}", reason);
                 }
                 A2dpEvent::SecurityRequired { .. } => debug!("a2dp: link security required"),

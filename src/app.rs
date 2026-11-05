@@ -15,6 +15,7 @@ use bt_classic_embassy::Application;
 use defmt::{error, info};
 
 use crate::bond::BondStore;
+use crate::call::Call;
 use crate::link::Link;
 use crate::pipeline::{Failure, Pipeline};
 use crate::status;
@@ -37,6 +38,8 @@ const INIT_RETRY_DELAY: Duration = Duration::from_millis(200);
 pub struct SourceApp {
     link: Link,
     pipeline: Pipeline,
+    /// The HFP/HSP Audio Gateway: the voice side of the bridge.
+    call: Call,
     /// Whether the controller finished initializing, so the profile can
     /// register its PSM and the link may page a speaker.
     ready: bool,
@@ -57,6 +60,7 @@ impl SourceApp {
         Self {
             link: Link::new(security, bonds),
             pipeline: Pipeline::new(),
+            call: Call::new(),
             ready: false,
             failed: false,
             attempts: 0,
@@ -109,9 +113,10 @@ impl Application for SourceApp {
         }
 
         // The link queues the pairing replies; the pipeline only looks at the
-        // profile traffic.
+        // profile traffic; the call service handles RFCOMM, SDP, and SCO.
         self.link.on_event(now, &event);
         self.pipeline.on_event(now, &event);
+        self.call.on_event(now, &event);
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -121,11 +126,13 @@ impl Application for SourceApp {
             self.retry_at,
             self.link.next_deadline(),
             self.pipeline.next_deadline(),
+            self.call.next_deadline(),
         ])
     }
 
     fn handle_timeout(&mut self, now: Instant) {
         self.pipeline.handle_timeout(now);
+        self.call.handle_timeout(now);
     }
 
     fn service(
@@ -150,14 +157,26 @@ impl Application for SourceApp {
 
         if self.ready {
             self.pipeline.register(stack);
+            self.call.register(now, stack);
         }
 
         self.link.service(now, stack);
 
-        // The profile only attaches once the link is authenticated, so the
-        // AVDTP channel opens over a link that already satisfies its policy.
+        // The profiles only attach once the link is authenticated, so the
+        // AVDTP channel and the voice SLC open over a link that already
+        // satisfies their policy.
         if let Some((handle, addr)) = self.link.link_for_profile() {
             self.pipeline.attach(now, handle, addr);
+            self.call.attach(now, handle, addr);
+        }
+
+        // The voice service decides whether the forced M1 spike enters a call,
+        // so A2DP is suspended before the next media packet goes out.
+        self.call.service(now, stack);
+        if self.call.in_call() {
+            self.pipeline.suspend(now);
+        } else {
+            self.pipeline.resume(now);
         }
 
         self.pipeline.service(now, stack);
@@ -170,13 +189,19 @@ impl Application for SourceApp {
         }
 
         // The link is quiet here if no stream is playing, so a pending bond can
-        // be written without stalling audio.
-        self.link.flush_bond(self.pipeline.streaming());
+        // be written without stalling audio. A call counts as busy too: a flash
+        // erase would be tens of milliseconds of silence in the middle of SCO.
+        self.link
+            .flush_bond(self.pipeline.streaming() || self.call.audio_active());
 
         // The LED keeps reporting the failure until the controller comes back,
-        // so the link state cannot hide it.
+        // so the link state cannot hide it. Call audio wins over the link state.
         if !self.failed {
-            status::set(self.link.led());
+            status::set(if self.call.audio_active() {
+                status::CALL
+            } else {
+                self.link.led()
+            });
         }
         Ok(())
     }

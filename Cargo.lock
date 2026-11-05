@@ -144,6 +144,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-classic-hfp"
+version = "0.0.1"
+dependencies = [
+ "bt-classic-core",
+ "bt-classic-rfcomm",
+ "bt-classic-sbc",
+ "defmt",
+ "derive_more",
+]
+
+[[package]]
+name = "bt-classic-rfcomm"
+version = "0.0.1"
+dependencies = [
+ "bt-classic-core",
+ "defmt",
+ "derive_more",
+]
+
+[[package]]
 name = "bt-classic-sbc"
 version = "0.0.1"
 dependencies = [
@@ -1539,6 +1559,8 @@ dependencies = [
  "bt-classic-a2dp",
  "bt-classic-core",
  "bt-classic-embassy",
+ "bt-classic-hfp",
+ "bt-classic-rfcomm",
  "cortex-m",
  "cortex-m-rt",
  "critical-section",
