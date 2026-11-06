@@ -177,6 +177,22 @@ impl Link {
             }
             Event::ConnectionFailed { addr, status } => {
                 warn!("connection to {} failed: {}", addr, status);
+                if *status == Status::CONNECTION_ALREADY_EXISTS {
+                    // The peer opened the link inbound while our page was in
+                    // flight. This is common when a headset that already
+                    // remembers us reconnects on its own: the page loses the
+                    // race, but the inbound request is the connection we
+                    // wanted. Keep the address as the target so that request
+                    // is accepted instead of blacklisting the peer as a dead
+                    // candidate.
+                    info!(
+                        "{} is already connecting inbound; keeping it as the target",
+                        addr
+                    );
+                    self.connected = None;
+                    self.schedule_retry(now);
+                    return;
+                }
                 if *status == Status::PAGE_TIMEOUT {
                     // Nothing at the baseband level answered. Without an
                     // inquiry the controller has no clock offset for a stored
