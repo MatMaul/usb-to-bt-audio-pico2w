@@ -7,10 +7,13 @@
 //! them, which is the only way to catch an SDP/runtime mismatch before a headset
 //! notices it.
 //!
-//! M1 is CVSD-only: the records advertise HFP 1.5 without wideband, and
-//! [`hfp_config`] offers `CodecSet::cvsd()`. Widening both to mSBC (features
-//! `0x0beb`, version `0x0106`) is a later step and must change all four values
-//! together.
+//! M1 advertises wideband HFP (mSBC) as well as narrowband CVSD. The Bose
+//! QC35 II used for bring-up refuses the legacy CVSD SCO setup but accepts the
+//! transparent eSCO link HFP uses for mSBC, so CVSD-only cannot carry a call
+//! with that headset. A peer that does not advertise mSBC still gets CVSD.
+//!
+//! The SDP values, the runtime config, and `with_wideband` must move together;
+//! a host test asserts it.
 
 use bt_classic_core::{SecurityRequirements, ServiceRecord};
 use bt_classic_hfp::{HfpConfig, HspConfig};
@@ -26,14 +29,15 @@ pub const HSP_SERVER_CHANNEL: u8 = 4;
 
 /// The HFP Audio Gateway feature mask, matching [`hfp_config`].
 ///
-/// This is `HfpConfig::audio_gateway(HFP_SERVER_CHANNEL).ag_features()` for the
-/// default (narrowband) codec set.
-pub const HFP_AG_FEATURES: u16 = 0x01eb;
+/// This is `HfpConfig::audio_gateway(HFP_SERVER_CHANNEL)
+/// .with_wideband(true).ag_features()`: the default features plus the mSBC
+/// codec-negotiation bits.
+pub const HFP_AG_FEATURES: u16 = 0x0beb;
 
 /// The advertised HFP version, matching [`hfp_config`].
 ///
-/// `0x0105` is HFP 1.5, the version whose records do not imply mSBC support.
-pub const HFP_AG_VERSION: u16 = 0x0105;
+/// `0x0106` is HFP 1.6, the version that advertises mSBC support.
+pub const HFP_AG_VERSION: u16 = 0x0106;
 
 /// The HFP Audio Gateway service record.
 pub static HFP_AG_RECORD: [ServiceRecord; 1] =
@@ -49,7 +53,7 @@ pub static HSP_AG_RECORD: [ServiceRecord; 1] =
 /// a host test asserts it.
 #[must_use]
 pub fn hfp_config() -> HfpConfig {
-    let mut config = HfpConfig::audio_gateway(HFP_SERVER_CHANNEL);
+    let mut config = HfpConfig::audio_gateway(HFP_SERVER_CHANNEL).with_wideband(true);
     // The voice SLC is gated exactly like A2DP: a headset that opens RFCOMM
     // before authentication is told to authenticate first.
     config.security = Some(SecurityRequirements::authenticated());
@@ -77,7 +81,8 @@ mod tests {
         assert_eq!(config.server_channel, HFP_SERVER_CHANNEL);
         assert_eq!(config.ag_features(), HFP_AG_FEATURES);
         assert_eq!(config.profile_version(), HFP_AG_VERSION);
-        assert!(!config.codecs.msbc, "M1 is CVSD-only");
+        assert!(config.codecs.cvsd, "CVSD is the fallback");
+        assert!(config.codecs.msbc, "mSBC is what the Bose QC35 II accepts");
         assert!(config.accept_sco, "the AG must accept SCO");
     }
 

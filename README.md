@@ -88,8 +88,11 @@ The same ACL link carries two profiles: A2DP for music and HFP/HSP for calls.
 The SDP database advertises both Audio Gateway records, and the voice service
 registers the RFCOMM PSM once so a headset can open the Service Level
 Connection. HFP is preferred; a headset without a Hands-Free record falls back
-to HSP. Both profiles require an authenticated link, like A2DP, and both are
-CVSD-only in M1 (HFP 1.5, no mSBC).
+to HSP. Both profiles require an authenticated link, like A2DP. HFP advertises
+mSBC as well as CVSD: the Bose QC35 II used for bring-up refuses the legacy
+CVSD SCO setup, so mSBC (over transparent eSCO) is what carries a call with that
+headset, while a peer that does not advertise mSBC still gets CVSD. HSP is
+always narrowband CVSD.
 
 After the link is secure, the board waits two seconds and then prewarms the SLC,
 so the first call does not pay for SDP and RFCOMM. Music keeps playing: the

@@ -10,8 +10,10 @@
 //! service prewarms the SLC when the link becomes secure, and the
 //! [`FORCE_CALL`] switch makes it answer immediately and feed a 1 kHz test tone
 //! so a real headset can prove the SDP records, the SLC, and SCO before the USB
-//! work starts. With the switch off, the service only keeps the SLC warm; M2
-//! replaces the switch with the microphone-driven mode gate.
+//! work starts. HFP offers mSBC and CVSD; the tone follows the codec's rate. A
+//! headset that does not advertise mSBC still gets CVSD. With the switch off,
+//! the service only keeps the SLC warm; M2 replaces the switch with the
+//! microphone-driven mode gate.
 //!
 //! The sans-IO split is preserved: core events are recorded in [`Call::on_event`]
 //! and [`Call::service`] applies the facade's actions to the stack.
@@ -43,17 +45,26 @@ const PREWARM_SLC: Duration = Duration::from_secs(2);
 const STATS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The CVSD speech rate: HFP narrowband and HSP are both 8 kHz.
-const SPEECH_RATE_HZ: usize = 8_000;
+const NARROWBAND_RATE_HZ: usize = 8_000;
 
-/// The transmit ring level to keep filled, in samples: about 30 ms.
-const TARGET_TX_SAMPLES: usize = SPEECH_RATE_HZ * 30 / 1000;
+/// The mSBC speech rate.
+const WIDEBAND_RATE_HZ: usize = 16_000;
 
-/// One period of the 1 kHz test tone at 8 kHz, as 16-bit samples.
+/// How much speech to keep in the transmit ring, in milliseconds.
+const TX_HOLD_MS: usize = 30;
+
+/// The largest transmit target, for the wideband codec.
+const MAX_TX_SAMPLES: usize = WIDEBAND_RATE_HZ * TX_HOLD_MS / 1000;
+
+/// One period of the 1 kHz test tone, at 16 points per period.
 ///
-/// Eight samples per period is a rough sine, but its fundamental is exactly
-/// 1 kHz, which is all the spike needs. The HFP facade drops the low byte for
+/// At 16 kHz every entry is used; at 8 kHz every second entry is, which keeps
+/// the pitch at 1 kHz for both codecs. The HFP facade drops the low byte for
 /// CVSD, so this is also a full-scale 8-bit tone.
-const TONE: [i16; 8] = [0, 7071, 10_000, 7071, 0, -7071, -10_000, -7071];
+const TONE: [i16; 16] = [
+    0, 3827, 7071, 9239, 10_000, 9239, 7071, 3827, 0, -3827, -7071, -9239, -10_000, -9239, -7071,
+    -3827,
+];
 
 /// M1 spike switch: answer a call as soon as a voice SLC is up.
 ///
@@ -552,20 +563,27 @@ impl Call {
     }
 
     fn feed_hfp(&mut self) {
+        // The codec decides the rate: CVSD is narrowband, mSBC is wideband.
+        let rate = match self.codec {
+            Some(AudioCodec::Msbc) => WIDEBAND_RATE_HZ,
+            _ => NARROWBAND_RATE_HZ,
+        };
+        let target = rate * TX_HOLD_MS / 1000;
+        let step = TONE.len() / (rate / 1000);
         let buffered = self.gateway.hfp().buffered_samples();
-        let needed = TARGET_TX_SAMPLES.saturating_sub(buffered);
+        let needed = target.saturating_sub(buffered);
         if needed > 0 {
-            let mut samples = [0i16; TARGET_TX_SAMPLES];
+            let mut samples = [0i16; MAX_TX_SAMPLES];
             for sample in &mut samples[..needed] {
                 *sample = TONE[self.tone_phase];
-                self.tone_phase = (self.tone_phase + 1) % TONE.len();
+                self.tone_phase = (self.tone_phase + step) % TONE.len();
             }
             if let Err(error) = self.gateway.hfp().write_pcm_i16(&samples[..needed]) {
                 debug!("call: cannot fill the HFP transmit ring: {}", error);
             }
         }
 
-        let mut received = [0i16; TARGET_TX_SAMPLES];
+        let mut received = [0i16; MAX_TX_SAMPLES];
         let count = self.gateway.hfp().read_pcm_i16(&mut received);
         for &sample in &received[..count] {
             let level = u32::from(sample.unsigned_abs());
@@ -579,20 +597,22 @@ impl Call {
     }
 
     fn feed_hsp(&mut self) {
+        let target = NARROWBAND_RATE_HZ * TX_HOLD_MS / 1000;
+        let step = TONE.len() / (NARROWBAND_RATE_HZ / 1000);
         let buffered = self.gateway.hsp().buffered_samples();
-        let needed = TARGET_TX_SAMPLES.saturating_sub(buffered);
+        let needed = target.saturating_sub(buffered);
         if needed > 0 {
-            let mut samples = [0i8; TARGET_TX_SAMPLES];
+            let mut samples = [0i8; MAX_TX_SAMPLES];
             for sample in &mut samples[..needed] {
                 *sample = (TONE[self.tone_phase] >> 8) as i8;
-                self.tone_phase = (self.tone_phase + 1) % TONE.len();
+                self.tone_phase = (self.tone_phase + step) % TONE.len();
             }
             if let Err(error) = self.gateway.hsp().write_pcm(&samples[..needed]) {
                 debug!("call: cannot fill the HSP transmit ring: {}", error);
             }
         }
 
-        let mut received = [0i8; TARGET_TX_SAMPLES];
+        let mut received = [0i8; MAX_TX_SAMPLES];
         let count = self.gateway.hsp().read_pcm(&mut received);
         for &sample in &received[..count] {
             let level = u32::from(sample.unsigned_abs());
