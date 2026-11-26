@@ -43,6 +43,8 @@ pub struct SourceApp {
     /// Whether the controller finished initializing, so the profile can
     /// register its PSM and the link may page a speaker.
     ready: bool,
+    /// Whether the controller's voice features were logged for this run.
+    features_logged: bool,
     /// Whether the controller failed to initialize and has not recovered. The
     /// LED reports that instead of the link state until it does.
     failed: bool,
@@ -62,6 +64,7 @@ impl SourceApp {
             pipeline: Pipeline::new(),
             call: Call::new(),
             ready: false,
+            features_logged: false,
             failed: false,
             attempts: 0,
             retry_at: None,
@@ -152,6 +155,32 @@ impl Application for SourceApp {
                 // nothing to restart and waiting again would spin.
                 error!("controller initialization could not be restarted");
                 self.gave_up = true;
+            }
+        }
+
+        if self.ready && !self.features_logged {
+            self.features_logged = true;
+            let features = stack.local_features();
+            // Page 0 of the LMP feature mask, little-endian: SCO link is byte 1
+            // bit 3, CVSD and transparent SCO are byte 2 bits 0 and 3, and
+            // extended SCO (eSCO) is byte 3 bit 7. These decide whether a call
+            // can carry audio at all, and which of SCO and eSCO the controller
+            // is willing to set up.
+            info!(
+                "hci: controller voice features sco={} cvsd={} transparent={} esco={}",
+                features[1] & 0x08 != 0,
+                features[2] & 0x01 != 0,
+                features[2] & 0x08 != 0,
+                features[3] & 0x80 != 0
+            );
+            if let Some(version) = stack.local_version() {
+                // The Broadcom/Cypress/Infineon SCO routing command is only
+                // sent for these manufacturers; logging the ID makes a
+                // controller that needs it (or one that does not) obvious.
+                info!(
+                    "hci: controller manufacturer={} lmp_version={}",
+                    version.manufacturer, version.lmp_version
+                );
             }
         }
 

@@ -17,4 +17,9 @@ rustflags = ["-C", "target-cpu=cortex-m33"]
 target = "thumbv8m.main-none-eabihf"
 
 [env]
-DEFMT_LOG = "info"
+# Compile-time `defmt` log level. `force = false` keeps it overridable from the
+# shell: a plain string entry defaults to `force = true`, which silently ignores
+# `DEFMT_LOG=debug cargo run --release`. defmt expands `option_env!("DEFMT_LOG")`
+# in every log statement, so Cargo tracks the value and a change rebuilds the
+# crates whose level changed.
+DEFMT_LOG = { value = "info", force = false }

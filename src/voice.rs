@@ -7,10 +7,13 @@
 //! them, which is the only way to catch an SDP/runtime mismatch before a headset
 //! notices it.
 //!
-//! M1 advertises wideband HFP (mSBC) as well as narrowband CVSD. The Bose
-//! QC35 II used for bring-up refuses the legacy CVSD SCO setup but accepts the
-//! transparent eSCO link HFP uses for mSBC, so CVSD-only cannot carry a call
-//! with that headset. A peer that does not advertise mSBC still gets CVSD.
+//! The controller initialization routes synchronous audio over the HCI
+//! transport (`StackConfig::sco_over_hci`). The CYW43439 defaults that audio to
+//! its PCM/I2S interface, which is not wired on the Pico W, so without the
+//! vendor routing command it acknowledges a synchronous setup with a success
+//! `Command Status` and then never reports the link. The board log shows the
+//! routing command (`0xFC1C`) accepted during initialization, so the wideband
+//! path uses the enhanced eSCO setup that the reference capture uses.
 //!
 //! The SDP values, the runtime config, and `with_wideband` must move together;
 //! a host test asserts it.
@@ -94,6 +97,15 @@ mod tests {
                 .attribute(SUPPORTED_FEATURES)
                 .map(|attribute| attribute.value),
             Some(Value::Uint16(HFP_AG_FEATURES))
+        );
+    }
+
+    #[test]
+    fn the_msbc_link_uses_the_enhanced_setup_command() {
+        let config = hfp_config();
+        assert!(
+            config.sco_msbc.esco.is_some(),
+            "mSBC uses transparent eSCO, the setup the reference capture uses"
         );
     }
 

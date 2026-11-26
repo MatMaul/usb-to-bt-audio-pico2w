@@ -71,7 +71,7 @@ const TONE: [i16; 16] = [
 /// Set to `true` to run the hardware validation: the headset hears a 1 kHz
 /// tone and A2DP is suspended while the SCO link is up. Leave it `false` for
 /// normal operation until M2 adds the USB microphone trigger.
-const FORCE_CALL: bool = false;
+const FORCE_CALL: bool = true;
 
 static HFP_TX: StaticCell<[i16; PCM_RING_SAMPLES]> = StaticCell::new();
 static HFP_RX: StaticCell<[i16; PCM_RING_SAMPLES]> = StaticCell::new();

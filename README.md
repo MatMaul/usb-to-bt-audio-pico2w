@@ -88,11 +88,21 @@ The same ACL link carries two profiles: A2DP for music and HFP/HSP for calls.
 The SDP database advertises both Audio Gateway records, and the voice service
 registers the RFCOMM PSM once so a headset can open the Service Level
 Connection. HFP is preferred; a headset without a Hands-Free record falls back
-to HSP. Both profiles require an authenticated link, like A2DP. HFP advertises
-mSBC as well as CVSD: the Bose QC35 II used for bring-up refuses the legacy
-CVSD SCO setup, so mSBC (over transparent eSCO) is what carries a call with that
-headset, while a peer that does not advertise mSBC still gets CVSD. HSP is
-always narrowband CVSD.
+to HSP. Both profiles require an authenticated link, like A2DP. HFP currently
+advertises narrowband CVSD only: wideband mSBC is implemented, but its
+parameters stay on the legacy setup command until the HCI SCO audio route is
+confirmed on the board. HSP is always narrowband CVSD.
+
+The CYW43439 defaults synchronous audio to its PCM/I2S interface. The Pico W
+wires only the SPI link, so the controller accepted both `Setup Synchronous
+Connection` and `Enhanced Setup Synchronous Connection` with a success `Command
+Status` and then never reported the link. `StackConfig::sco_over_hci` now sends
+the Broadcom/Cypress/Infineon `Write_SCO_PCM_Int_Param` (`0xFC1C`, routing =
+HCI) and `Write_Synchronous_Flow_Control_Enable` (`0x0C2F`) during
+initialization. A `btmon` capture of a working Linux host with the same headset
+confirmed that the HCI setup block itself was already correct. The remaining
+step is verifying the route on hardware; [`DEBUG.md`](DEBUG.md) has the
+measurements and the exact commands.
 
 After the link is secure, the board waits two seconds and then prewarms the SLC,
 so the first call does not pay for SDP and RFCOMM. Music keeps playing: the
@@ -100,11 +110,25 @@ voice session sits idle next to A2DP until a call starts.
 
 M1 has no USB microphone and no mode gate, so the call is triggered by a
 compile-time switch. Set `FORCE_CALL` to `true` in `src/call.rs` and flash: the
-board answers as soon as the voice SLC is up, suspends A2DP, and sends a 1 kHz
-test tone to the headset while draining the headset microphone. The log reports
-the profile, codec, SCO link, and a 60 s statistics line; the LED double-blinks.
-A headset hangup ends the call and does not immediately answer again. Leave the
-switch at `false` for normal music-only operation.
+board answers as soon as the voice SLC is up, suspends A2DP, and (once the
+synchronous link is up) sends a 1 kHz test tone to the headset while draining
+the headset microphone. The log reports the profile, codec, SCO link, and a 60 s
+statistics line; the LED double-blinks. A headset hangup ends the call and does
+not immediately answer again. Leave the switch at `false` for normal music-only
+operation.
+
+The log says which synchronous link the controller is asked for. At boot,
+`hci: controller voice features sco=… cvsd=… transparent=… esco=…` and
+`hci: controller manufacturer=… lmp_version=…` report what the controller
+advertises, and each call logs
+`hfp: synchronous link setup codec=… enhanced=… packet_type=…`. With
+`sco_over_hci`, a Broadcom/Cypress/Infineon controller also receives the two
+SCO routing commands before `Ready`. If the
+controller accepts `Enhanced Setup Synchronous Connection` but never reports the
+link, the host only sees its own pending-setup deadline, which arrives as status
+`0xfe` (`HOST_TIMEOUT`) and not as a controller error. The Audio Gateway then
+retries once with the legacy `Setup Synchronous Connection` before failing the
+call, so that case costs two setup attempts instead of one.
 
 The USB microphone, the microphone-driven mode gate, and the automatic
 suspend/resume hangover are the next milestone ([`PLAN_HFP.md`](PLAN_HFP.md)).
@@ -201,6 +225,32 @@ ELF with picotool:
 ```sh
 picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/usb-to-bt-audio-pico2w
 ```
+
+### Log level
+
+`defmt` filters messages when the macros expand, so the level is chosen per
+build, not at runtime. The default is `info`, and `DEFMT_LOG` stays overridable
+from the shell (`.cargo/config.toml` sets `force = false`), so switching costs
+only a rebuild:
+
+```sh
+DEFMT_LOG=debug cargo run --release
+```
+
+The levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. A bare level
+is the default for every crate. A `crate=level` entry overrides one crate, and it
+should sit next to a bare level: with only `crate=level` entries the other crates
+fall back to `error`. Crate names use underscores, not the dashes of the package
+name:
+
+```sh
+DEFMT_LOG=info,bt_classic_core=debug cargo run --release
+DEFMT_LOG=info,usb_to_bt_audio_pico2w=debug cargo run --release
+```
+
+defmt makes Cargo track `DEFMT_LOG`, so a changed value rebuilds the affected
+crates and no `cargo clean` is needed. A message the filter drops is not emitted,
+and its argument expressions are not evaluated.
 
 The dependency graph points at the sibling `bt-classic-rs` and `embassy`
 checkouts, and patches `embassy-time`/`embassy-sync` to the local Embassy tree so

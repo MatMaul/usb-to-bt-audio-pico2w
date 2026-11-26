@@ -264,6 +264,13 @@ fn stack_config() -> StackConfig {
         // fragments are in flight (~2 KiB), and a link that cannot keep up shows
         // up as `WouldBlock` at the L2CAP layer instead of a dead transport.
         controller_to_host_flow_control: true,
+        // The CYW43439 defaults synchronous audio to its PCM/I2S interface,
+        // which is not wired on the Pico W. Route it over the HCI transport
+        // instead. Without this the controller accepts a synchronous setup
+        // command but never reports the resulting link. The stack only sends
+        // the vendor command for Broadcom/Cypress/Infineon controllers, and
+        // enables synchronous flow control reporting alongside it.
+        sco_over_hci: true,
         ..StackConfig::default()
     }
 }

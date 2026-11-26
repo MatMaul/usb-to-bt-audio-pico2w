@@ -78,6 +78,14 @@ pub struct Link {
     forget_bond: bool,
 }
 
+/// The peer this build always targets, for bring-up.
+///
+/// `None` discovers and bonds normally. When set, the link pages this address
+/// first, whether or not a bond is stored, so a nearby speaker cannot win the
+/// inquiry while the headset under test is being brought up. The address is in
+/// HCI order; the conventional form is `04:52:C7:09:E1:6B` (the Bose QC35 II).
+const FORCED_TARGET: Option<BdAddr> = Some(BdAddr::new([0x6b, 0xe1, 0x09, 0xc7, 0x52, 0x04]));
+
 impl Link {
     /// Creates the link state from the stored bond, seeding the security manager
     /// so the controller can answer the peer's link key request.
@@ -98,7 +106,7 @@ impl Link {
         Self {
             security,
             bonds,
-            policy: TargetPolicy::new(saved.map(|bond| bond.addr)),
+            policy: TargetPolicy::new(saved.map(|bond| bond.addr).or(FORCED_TARGET)),
             ready: false,
             stage: Stage::Idle,
             discovered: None,
